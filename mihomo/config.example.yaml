@@ -1,0 +1,27 @@
+# Mihomo (Clash Meta) minimal example configuration for Docker sidecar proxy.
+# Copy this file to `mihomo/config.yaml` and fill in your own proxy nodes/providers.
+
+mixed-port: 7890
+allow-lan: true
+bind-address: "*"
+mode: rule
+log-level: info
+external-controller: "0.0.0.0:9090"
+# secret: "change-me-if-exposed"
+
+proxies:
+  # Replace with your own proxy node or use proxy-providers
+  - name: "Example-Node"
+    type: socks5
+    server: 127.0.0.1
+    port: 1080
+
+proxy-groups:
+  - name: "PROXY"
+    type: select
+    proxies:
+      - Example-Node
+
+rules:
+  - GEOIP,LAN,DIRECT,no-resolve
+  - MATCH,PROXY
