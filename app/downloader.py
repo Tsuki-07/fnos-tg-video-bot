@@ -6,11 +6,18 @@ import asyncio
 import logging
 import os
 import time
+import weakref
 from collections.abc import Awaitable, Callable
 from pathlib import Path
+from typing import Any
 
 from telethon import TelegramClient
-from telethon.errors import FileMigrateError, FileReferenceExpiredError, FloodWaitError
+from telethon.errors import (
+    AuthKeyUnregisteredError,
+    FileMigrateError,
+    FileReferenceExpiredError,
+    FloodWaitError,
+)
 from telethon.network import MTProtoSender
 from telethon.tl.functions.upload import GetFileRequest
 from telethon.tl.types import Document, InputDocumentFileLocation, Message
@@ -42,13 +49,52 @@ def _write_at_offset(fd: int, offset: int, data: bytes) -> None:
     os.write(fd, data)
 
 
-async def _open_dc_sender(client: TelegramClient, dc_id: int) -> MTProtoSender:
-    """Open an authenticated MTProtoSender to the target Telegram datacenter."""
-    if dc_id != client.session.dc_id:
-        return await client._create_exported_sender(dc_id)
+# Cache exported DC auth keys and serialize ExportAuthorization per (client, dc_id)
+# to prevent concurrent ImportAuthorizationRequest calls from invalidating each other.
+_EXPORTED_AUTH_KEYS: weakref.WeakKeyDictionary[TelegramClient, dict[int, Any]] = (
+    weakref.WeakKeyDictionary()
+)
+_EXPORT_LOCKS: weakref.WeakKeyDictionary[TelegramClient, dict[int, asyncio.Lock]] = (
+    weakref.WeakKeyDictionary()
+)
 
+
+def _get_export_lock(client: TelegramClient, dc_id: int) -> asyncio.Lock:
+    locks = _EXPORT_LOCKS.get(client)
+    if locks is None:
+        locks = {}
+        _EXPORT_LOCKS[client] = locks
+    lock = locks.get(dc_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        locks[dc_id] = lock
+    return lock
+
+
+def _get_cached_dc_auth_key(client: TelegramClient, dc_id: int) -> Any | None:
+    keys = _EXPORTED_AUTH_KEYS.get(client)
+    return keys.get(dc_id) if keys else None
+
+
+def _set_cached_dc_auth_key(client: TelegramClient, dc_id: int, auth_key: Any) -> None:
+    keys = _EXPORTED_AUTH_KEYS.get(client)
+    if keys is None:
+        keys = {}
+        _EXPORTED_AUTH_KEYS[client] = keys
+    keys[dc_id] = auth_key
+
+
+def _clear_cached_dc_auth_key(client: TelegramClient, dc_id: int) -> None:
+    keys = _EXPORTED_AUTH_KEYS.get(client)
+    if keys:
+        keys.pop(dc_id, None)
+
+
+async def _connect_sender_with_key(
+    client: TelegramClient, dc_id: int, auth_key: Any
+) -> MTProtoSender:
     dc = await client._get_dc(dc_id)
-    sender = MTProtoSender(client.session.auth_key, loggers=client._log)
+    sender = MTProtoSender(auth_key, loggers=client._log)
     await sender.connect(
         client._connection(
             dc.ip_address,
@@ -59,6 +105,32 @@ async def _open_dc_sender(client: TelegramClient, dc_id: int) -> MTProtoSender:
         )
     )
     return sender
+
+
+async def _open_dc_sender(client: TelegramClient, dc_id: int) -> MTProtoSender:
+    """Open an authenticated MTProtoSender to the target Telegram datacenter.
+
+    For foreign DCs, serializes ExportAuthorization/ImportAuthorization once per
+    (client, dc_id) and reuses the exported auth_key across all parallel workers.
+    """
+    if dc_id == client.session.dc_id:
+        return await _connect_sender_with_key(client, dc_id, client.session.auth_key)
+
+    cached_key = _get_cached_dc_auth_key(client, dc_id)
+    if cached_key is not None:
+        return await _connect_sender_with_key(client, dc_id, cached_key)
+
+    lock = _get_export_lock(client, dc_id)
+    async with lock:
+        cached_key = _get_cached_dc_auth_key(client, dc_id)
+        if cached_key is not None:
+            return await _connect_sender_with_key(client, dc_id, cached_key)
+
+        sender = await client._create_exported_sender(dc_id)
+        auth_key = getattr(sender, "auth_key", None)
+        if auth_key is not None:
+            _set_cached_dc_auth_key(client, dc_id, auth_key)
+        return sender
 
 
 async def _close_senders(senders: list[MTProtoSender]) -> None:
@@ -89,22 +161,36 @@ def _build_location(doc: Document) -> InputDocumentFileLocation:
 async def _open_dc_senders(
     client: TelegramClient, dc_id: int, count: int
 ) -> list[MTProtoSender]:
-    """Open multiple senders cleanly, closing partial connections if any fails."""
-    results = await asyncio.gather(
-        *(_open_dc_sender(client, dc_id) for _ in range(count)),
-        return_exceptions=True,
-    )
+    """Open multiple senders cleanly, priming foreign-DC auth once before parallelizing."""
+    if count <= 0:
+        return []
+
+    is_foreign_dc = hasattr(client, "session") and dc_id != client.session.dc_id
     opened: list[MTProtoSender] = []
-    first_exc: BaseException | None = None
-    for item in results:
-        if isinstance(item, BaseException):
-            if first_exc is None:
-                first_exc = item
-        else:
-            opened.append(item)
-    if first_exc is not None:
-        await _close_senders(opened)
-        raise first_exc
+    remaining = count
+
+    if is_foreign_dc and _get_cached_dc_auth_key(client, dc_id) is None:
+        # Prime the exported auth_key once before fanning out the remaining workers.
+        first = await _open_dc_sender(client, dc_id)
+        opened.append(first)
+        remaining -= 1
+
+    if remaining > 0:
+        results = await asyncio.gather(
+            *(_open_dc_sender(client, dc_id) for _ in range(remaining)),
+            return_exceptions=True,
+        )
+        first_exc: BaseException | None = None
+        for item in results:
+            if isinstance(item, BaseException):
+                if first_exc is None:
+                    first_exc = item
+            else:
+                opened.append(item)
+        if first_exc is not None:
+            await _close_senders(opened)
+            raise first_exc
+
     return opened
 
 
@@ -268,6 +354,9 @@ async def _parallel_download(
                                         new_doc = await _refresh_document(client, message)
                                         location = _build_location(new_doc)
                             except FileMigrateError:
+                                raise
+                            except AuthKeyUnregisteredError:
+                                _clear_cached_dc_auth_key(client, dc_id)
                                 raise
                             except asyncio.CancelledError:
                                 raise

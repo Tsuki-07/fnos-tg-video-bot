@@ -70,6 +70,9 @@ def _install_telethon_and_dotenv_shims_if_needed() -> None:
     class _DummyMTProtoSender:
         pass
 
+    class AuthKeyUnregisteredError(Exception):
+        pass
+
     class FileMigrateError(Exception):
         def __init__(self, new_dc: int) -> None:
             super().__init__(f"migrate to {new_dc}")
@@ -201,6 +204,7 @@ def _install_telethon_and_dotenv_shims_if_needed() -> None:
     telethon_mod.TelegramClient = _DummyTelegramClient  # type: ignore[attr-defined]
     telethon_mod.events = _DummyEvents  # type: ignore[attr-defined]
 
+    errors_mod.AuthKeyUnregisteredError = AuthKeyUnregisteredError  # type: ignore[attr-defined]
     errors_mod.ChannelPrivateError = ChannelPrivateError  # type: ignore[attr-defined]
     errors_mod.FileMigrateError = FileMigrateError  # type: ignore[attr-defined]
     errors_mod.FileReferenceExpiredError = FileReferenceExpiredError  # type: ignore[attr-defined]
@@ -453,6 +457,55 @@ class DownloaderResilienceTests(unittest.IsolatedAsyncioTestCase):
             assert bm is not None
             self.assertEqual(bm.completed_bytes(), 512)
             self.assertEqual(bm.pending_parts(), [1])
+
+    async def test_cross_dc_senders_export_auth_once_and_reuse_key(self) -> None:
+        export_calls = 0
+        connect_keys: list[object] = []
+
+        class _ExportedSender:
+            def __init__(self, auth_key: object) -> None:
+                self.auth_key = auth_key
+                self._connected = True
+
+            async def connect(self, conn: object) -> None:
+                connect_keys.append(self.auth_key)
+
+            async def disconnect(self) -> None:
+                self._connected = False
+
+        class _ForeignDCClient:
+            def __init__(self) -> None:
+                self.session = types.SimpleNamespace(dc_id=5, auth_key="home_key")
+                self._log = None
+                self._proxy = None
+
+            async def _get_dc(self, dc_id: int) -> object:
+                return types.SimpleNamespace(id=dc_id, ip_address="149.154.167.50", port=443)
+
+            def _connection(self, *args: object, **kwargs: object) -> object:
+                return ("conn", args, kwargs)
+
+            async def _create_exported_sender(self, dc_id: int) -> _ExportedSender:
+                nonlocal export_calls
+                export_calls += 1
+                await asyncio.sleep(0.02)
+                return _ExportedSender(auth_key=f"exported_dc{dc_id}_key")
+
+        client = _ForeignDCClient()
+        with patch.object(downloader_mod, "MTProtoSender", side_effect=lambda key, **kw: _ExportedSender(key)):
+            # Two concurrent tasks each opening 4 senders to foreign DC 4 -> 8 senders total.
+            s1, s2 = await asyncio.gather(
+                downloader_mod._open_dc_senders(client, 4, 4),  # type: ignore[arg-type]
+                downloader_mod._open_dc_senders(client, 4, 4),  # type: ignore[arg-type]
+            )
+            self.assertEqual(len(s1), 4)
+            self.assertEqual(len(s2), 4)
+            # ExportAuthorization / ImportAuthorization must run EXACTLY ONCE across all 8 senders!
+            self.assertEqual(export_calls, 1)
+            # The other 7 senders reused the cached auth_key directly.
+            self.assertEqual(len(connect_keys), 7)
+            self.assertTrue(all(k == "exported_dc4_key" for k in connect_keys))
+            await downloader_mod._close_senders(s1 + s2)
 
 
 class BotServiceAndCommandsTests(unittest.IsolatedAsyncioTestCase):
