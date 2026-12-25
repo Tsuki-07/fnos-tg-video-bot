@@ -217,3 +217,35 @@ def matches_part_owner(part_path: Path, *, file_unique_id: str, file_size: int) 
         )
     except Exception:
         return False
+
+
+def get_resumed_bytes(
+    part_path: Path,
+    *,
+    file_unique_id: str,
+    file_size: int,
+    chunk_size: int = 512 * 1024,
+) -> int:
+    """Return actual downloaded bytes on disk, safe for sparse parallel .part files.
+
+    For parallel downloads, reads exact completed bytes from the chunk bitmap instead
+    of ``stat().st_size`` (which reports full logical size as soon as the last chunk lands).
+    """
+    if not part_path.exists():
+        return 0
+    meta_path = meta_path_for(part_path)
+    bitmap = ResumeBitmap.load(
+        meta_path,
+        file_unique_id=file_unique_id,
+        file_size=file_size,
+        chunk_size=chunk_size,
+    )
+    if bitmap is not None:
+        return bitmap.completed_bytes()
+    if can_resume_sequential(meta_path, file_unique_id=file_unique_id, file_size=file_size):
+        try:
+            size = part_path.stat().st_size
+        except OSError:
+            return 0
+        return min(file_size, size) if file_size > 0 else size
+    return 0

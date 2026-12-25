@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import mimetypes
+import os
 import re
+from collections.abc import Iterable
 from datetime import datetime
 from pathlib import Path
 
@@ -136,21 +138,36 @@ def build_target_filename(
     return f"{safe_stem}{suffix}"
 
 
-def allocate_unique_paths(download_dir: Path, filename: str) -> tuple[Path, Path]:
-    """Return (part_path, final_path) without colliding with existing or in-flight files."""
+def _norm_path_key(path: Path) -> str:
+    return os.path.normcase(os.path.abspath(str(path)))
+
+
+def allocate_unique_paths(
+    download_dir: Path,
+    filename: str,
+    reserved_paths: Iterable[Path] | None = None,
+) -> tuple[Path, Path]:
+    """Return (part_path, final_path) without colliding with existing, in-flight, or reserved paths."""
     download_dir.mkdir(parents=True, exist_ok=True)
     parsed = Path(filename)
     stem = parsed.stem
     suffix = parsed.suffix
 
+    reserved_keys = {_norm_path_key(p) for p in (reserved_paths or ())}
+
     candidate = download_dir / filename
     counter = 2
-    while candidate.exists() or candidate.with_name(f"{candidate.name}.part").exists():
+    while True:
+        part_path = candidate.with_name(f"{candidate.name}.part")
+        if (
+            not candidate.exists()
+            and not part_path.exists()
+            and _norm_path_key(candidate) not in reserved_keys
+            and _norm_path_key(part_path) not in reserved_keys
+        ):
+            return part_path, candidate
         candidate = download_dir / f"{stem}_{counter}{suffix}"
         counter += 1
-
-    part_path = candidate.with_name(f"{candidate.name}.part")
-    return part_path, candidate
 
 
 def format_bytes(size: int | float) -> str:

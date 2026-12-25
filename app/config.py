@@ -115,12 +115,12 @@ def load_config() -> Config:
     proxy_type = (os.getenv("PROXY_TYPE", "socks5").strip().lower() or "socks5") if proxy_host else None
     if proxy_type and proxy_type not in {"socks5", "socks4", "http"}:
         raise ValueError(f"PROXY_TYPE 仅支持 socks5 / socks4 / http，当前值: {proxy_type!r}")
-    proxy_port = _parse_int_env("PROXY_PORT", 20170, minimum=1) if proxy_host else None
+    proxy_port = _parse_int_env("PROXY_PORT", 7890, minimum=1) if proxy_host else None
     proxy_username = os.getenv("PROXY_USERNAME", "").strip() or None
     proxy_password = os.getenv("PROXY_PASSWORD", "").strip() or None
 
     max_concurrent = _parse_int_env("MAX_CONCURRENT_DOWNLOADS", 2, minimum=1)
-    download_workers = _parse_int_env("DOWNLOAD_WORKERS", 4, minimum=1)
+    download_workers = _parse_int_env("DOWNLOAD_WORKERS", 8, minimum=1)
     threshold_mb = _parse_int_env("PARALLEL_THRESHOLD_MB", 10, minimum=1)
     progress_sec = float(_parse_int_env("PROGRESS_INTERVAL_SEC", 5, minimum=2))
     speed_limit_raw = os.getenv("DOWNLOAD_SPEED_LIMIT", "").strip()

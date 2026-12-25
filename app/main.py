@@ -160,6 +160,7 @@ async def _run() -> None:
             config.download_dir,
             format_speed_limit(rate_limiter.limit_bps),
         )
+        await service.register_bot_commands()
         await _init_user_client(user_client)
         await service.recover_pending_tasks()
 

@@ -20,7 +20,8 @@
   - Shared async token-bucket limiter across all concurrent tasks and chunk workers.
   - Adjust speed on the fly with `/limit 5M`, `/limit 800K`, `/limit 20Mbps`, or `/limit 0` (persisted across restarts).
   - Schedule automatic peak/off-peak throttling with `/schedule 20:00-01:00 2M` (supports overnight wrap-around windows).
-- **Interactive Task Control**: Inline **`❌ Cancel`** button on every queued/active progress card, plus `/pause`, `/resume`, and `/cancel_all`.
+- **Interactive Task Control & Auto-Recovery**: Inline **`❌ Cancel`** button on active cards, anti-spam batch summary for multi-video albums/ranges, `/queue` inspector, `/pause` (live card status refresh) / `/resume` / `/cancel_all`, automatic resume-preserving backoff retries (2 attempts) on transient network blips plus a persistent inline **`🔄 Retry`** button, and auto-registered Telegram slash command menu.
+- **Proxy & Telegram Latency Diagnostics (`/ping`)**: Probe proxy TCP reachability, Bot/Userbot MTProto DC RTT (min/avg/max), and live aggregate download speed.
 - **Smart Caption Naming & Flexible Folder Modes**:
   - Automatically extracts clean titles from message captions when videos lack descriptive filenames (e.g. `video.mp4`, `IMG_1234.mp4`, numeric IDs).
   - Switch between flat root storage (`/dir flat`), automatic per-channel subfolders (`/dir channel`), or custom subfolders (`/dir Anime`).
@@ -28,7 +29,7 @@
   - Writes to `.part` temporary files and atomically renames only after exact byte-size verification, preventing media servers (fnOS Video / Jellyfin / Emby / Plex) from scraping incomplete files.
   - Configurable free-space protection (`MIN_FREE_SPACE_GB`, default 20 GB) that auto-pauses downloads before filling up your NAS.
   - Ad/preview filtering (`/filter size 5M`, `/filter duration 15`), orphan `.part` cleanup (`/clean`), SQLite deduplication, user ID whitelist, and quiet Telethon reconnect logs.
-- **All-in-One Docker Compose with Mihomo Sidecar**: Includes an optional `metacubex/mihomo` container sharing the Compose network (`socks5://mihomo:7890`) for NAS hosts without a system-level proxy.
+- **All-in-One Docker Compose with Mihomo Sidecar**: Includes an optional `metacubex/mihomo` container sharing the Compose internal network (`socks5://mihomo:7890`) without exposing proxy or controller ports on the host LAN by default.
 
 ---
 
@@ -112,7 +113,9 @@ docker compose logs -f tgbot
 | Command | Description |
 | --- | --- |
 | `/start`, `/help` | Show save mode, proxy, speed limit, schedule, filters, and command list |
-| `/status` | View queue status, active downloads, speed limits, session state, and NAS free space |
+| `/status` | View queue state, active download progress/speed, speed limits, session state, and NAS free space |
+| `/queue` | Inspect active, queued, and retryable failed tasks with quick cancel/retry buttons |
+| `/ping` | Test proxy port TCP reachability, Telegram DC MTProto RTT, and live download speed |
 | `/recent` | List the 10 most recently downloaded videos |
 | `/limit [speed]` | View or hot-adjust global download speed (e.g. `/limit 5M`, `/limit 800K`, `/limit 20Mbps`, `/limit 0`) |
 | `/schedule [HH:MM-HH:MM speed [other] \| off]` | Set daily automatic speed schedule (e.g. `/schedule 20:00-01:00 2M`, `/schedule off`) |

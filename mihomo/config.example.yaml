@@ -6,8 +6,9 @@ allow-lan: true
 bind-address: "*"
 mode: rule
 log-level: info
+# 仅在需要面板管理时启用，并强烈建议设置随机 secret 防止未授权控制
 external-controller: "0.0.0.0:9090"
-# secret: "change-me-if-exposed"
+secret: "please-change-this-secret"
 
 proxies:
   # Replace with your own proxy node or use proxy-providers

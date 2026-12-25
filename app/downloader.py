@@ -86,6 +86,32 @@ def _build_location(doc: Document) -> InputDocumentFileLocation:
     )
 
 
+async def _open_dc_senders(
+    client: TelegramClient, dc_id: int, count: int
+) -> list[MTProtoSender]:
+    """Open multiple senders cleanly, closing partial connections if any fails."""
+    results = await asyncio.gather(
+        *(_open_dc_sender(client, dc_id) for _ in range(count)),
+        return_exceptions=True,
+    )
+    opened: list[MTProtoSender] = []
+    first_exc: BaseException | None = None
+    for item in results:
+        if isinstance(item, BaseException):
+            if first_exc is None:
+                first_exc = item
+        else:
+            opened.append(item)
+    if first_exc is not None:
+        await _close_senders(opened)
+        raise first_exc
+    return opened
+
+
+class _ParallelSetupError(RuntimeError):
+    """Raised when parallel DC senders cannot be initialized before any chunk lands."""
+
+
 async def _parallel_download(
     client: TelegramClient,
     message: Message,
@@ -138,119 +164,173 @@ async def _parallel_download(
             await on_progress(file_size, file_size, 0.0)
         return
 
-    effective_workers = max(1, min(worker_count, len(pending)))
-
     dc_id = doc.dc_id
-    senders: list[MTProtoSender] = []
+    downloaded = resumed_bytes
+    session_downloaded = 0
+    started_at = time.monotonic()
+    write_lock = asyncio.Lock()
+    ref_lock = asyncio.Lock()
+    meta_lock = asyncio.Lock()
+    chunks_since_save = 0
+    last_meta_save = started_at
+    location = _build_location(doc)
+
+    flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_BINARY", 0)
+    if not resuming:
+        flags |= os.O_TRUNC
+    fd = os.open(part_path, flags, 0o644)
+    bitmap.save(meta_path)
+    completed_all = False
+
     try:
-        try:
-            senders = await asyncio.gather(
-                *(_open_dc_sender(client, dc_id) for _ in range(effective_workers))
-            )
-        except FileMigrateError as exc:
-            await _close_senders(senders)
-            senders = await asyncio.gather(
-                *(_open_dc_sender(client, exc.new_dc) for _ in range(effective_workers))
-            )
+        if on_progress is not None and resumed_bytes > 0:
+            await on_progress(downloaded, file_size, 0.0)
 
-        part_queue: asyncio.Queue[int] = asyncio.Queue()
-        for idx in pending:
-            part_queue.put_nowait(idx)
+        for migrate_round in range(3):
+            pending = bitmap.pending_parts()
+            if not pending:
+                break
 
-        downloaded = resumed_bytes
-        session_downloaded = 0
-        started_at = time.monotonic()
-        write_lock = asyncio.Lock()
-        ref_lock = asyncio.Lock()
-        meta_lock = asyncio.Lock()
-        chunks_since_save = 0
-        last_meta_save = started_at
-        location = _build_location(doc)
-
-        flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_BINARY", 0)
-        if not resuming:
-            flags |= os.O_TRUNC
-        fd = os.open(part_path, flags, 0o644)
-        bitmap.save(meta_path)
-        completed_all = False
-        try:
-            if on_progress is not None and resumed_bytes > 0:
-                await on_progress(downloaded, file_size, 0.0)
-
-            async def worker(sender: MTProtoSender) -> None:
-                nonlocal downloaded, session_downloaded, location, chunks_since_save, last_meta_save
-                while True:
-                    try:
-                        part_idx = part_queue.get_nowait()
-                    except asyncio.QueueEmpty:
-                        return
-
-                    offset = part_idx * CHUNK_SIZE
-                    limit = CHUNK_SIZE
-                    expected_bytes = min(limit, max(0, file_size - offset)) if file_size > 0 else limit
-                    for attempt in range(4):
-                        try:
-                            if rate_limiter is not None and expected_bytes > 0:
-                                await rate_limiter.acquire(expected_bytes)
-                            async with ref_lock:
-                                current_loc = location
-                            result = await sender.send(
-                                GetFileRequest(location=current_loc, offset=offset, limit=limit)
-                            )
-                            data = result.bytes
-                            if hasattr(os, "pwrite"):
-                                await asyncio.to_thread(_write_at_offset, fd, offset, data)
-                            else:
-                                async with write_lock:
-                                    _write_at_offset(fd, offset, data)
-
-                            downloaded += len(data)
-                            session_downloaded += len(data)
-                            async with meta_lock:
-                                bitmap.mark_done(part_idx)
-                                chunks_since_save += 1
-                                now = time.monotonic()
-                                if chunks_since_save >= 8 or (now - last_meta_save) >= 2.0:
-                                    bitmap.save(meta_path)
-                                    chunks_since_save = 0
-                                    last_meta_save = now
-
-                            if on_progress is not None:
-                                elapsed = max(0.001, time.monotonic() - started_at)
-                                await on_progress(downloaded, file_size, session_downloaded / elapsed)
-                            break
-                        except FloodWaitError as exc:
-                            wait_sec = exc.seconds + 1
-                            logger.warning("触发 Telegram FloodWait，等待 %s 秒", wait_sec)
-                            await asyncio.sleep(wait_sec)
-                        except FileReferenceExpiredError:
-                            async with ref_lock:
-                                new_doc = await _refresh_document(client, message)
-                                location = _build_location(new_doc)
-                        except FileMigrateError as exc:
-                            raise exc
-                        except asyncio.CancelledError:
-                            raise
-                        except Exception as exc:
-                            if attempt == 3:
-                                raise RuntimeError(f"分片 {part_idx} 下载失败: {exc}") from exc
-                            await asyncio.sleep(1.5 * (attempt + 1))
-
-                    part_queue.task_done()
-
-            await asyncio.gather(*(worker(sender) for sender in senders))
-            os.fsync(fd)
-            completed_all = True
-        finally:
+            effective_workers = max(1, min(worker_count, len(pending)))
+            senders: list[MTProtoSender] = []
             try:
-                if not completed_all:
-                    os.fsync(fd)
+                try:
+                    senders = await _open_dc_senders(client, dc_id, effective_workers)
+                except FileMigrateError as exc:
+                    logger.info("建连阶段触发 DC 迁移：%s -> %s", dc_id, exc.new_dc)
+                    dc_id = exc.new_dc
+                    continue
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    if bitmap.completed_part_count() == 0:
+                        raise _ParallelSetupError(f"初始化并发下载连接失败: {exc}") from exc
+                    raise
+
+                part_queue: asyncio.Queue[int] = asyncio.Queue()
+                for idx in pending:
+                    part_queue.put_nowait(idx)
+
+                async def worker(sender: MTProtoSender) -> None:
+                    nonlocal downloaded, session_downloaded, location, chunks_since_save, last_meta_save
+                    active_sender = sender
+                    while True:
+                        try:
+                            part_idx = part_queue.get_nowait()
+                        except asyncio.QueueEmpty:
+                            return
+
+                        offset = part_idx * CHUNK_SIZE
+                        limit = CHUNK_SIZE
+                        expected_bytes = min(limit, max(0, file_size - offset)) if file_size > 0 else limit
+                        max_attempts = 6
+                        for attempt in range(max_attempts):
+                            try:
+                                if rate_limiter is not None and expected_bytes > 0:
+                                    await rate_limiter.acquire(expected_bytes)
+                                async with ref_lock:
+                                    current_loc = location
+                                result = await active_sender.send(
+                                    GetFileRequest(location=current_loc, offset=offset, limit=limit)
+                                )
+                                data = result.bytes
+                                if hasattr(os, "pwrite"):
+                                    await asyncio.to_thread(_write_at_offset, fd, offset, data)
+                                else:
+                                    async with write_lock:
+                                        _write_at_offset(fd, offset, data)
+
+                                async with meta_lock:
+                                    if not bitmap.is_done(part_idx):
+                                        bitmap.mark_done(part_idx)
+                                        downloaded += len(data)
+                                        session_downloaded += len(data)
+                                        chunks_since_save += 1
+                                        now = time.monotonic()
+                                        if chunks_since_save >= 8 or (now - last_meta_save) >= 2.0:
+                                            bitmap.save(meta_path)
+                                            chunks_since_save = 0
+                                            last_meta_save = now
+                                    cur_downloaded = downloaded
+                                    cur_session = session_downloaded
+
+                                if on_progress is not None:
+                                    elapsed = max(0.001, time.monotonic() - started_at)
+                                    await on_progress(cur_downloaded, file_size, cur_session / elapsed)
+                                break
+                            except FloodWaitError as exc:
+                                wait_sec = exc.seconds + 1
+                                logger.warning("触发 Telegram FloodWait，等待 %s 秒", wait_sec)
+                                await asyncio.sleep(wait_sec)
+                            except FileReferenceExpiredError:
+                                async with ref_lock:
+                                    if location.file_reference == current_loc.file_reference:
+                                        new_doc = await _refresh_document(client, message)
+                                        location = _build_location(new_doc)
+                            except FileMigrateError:
+                                raise
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception as exc:
+                                if attempt == max_attempts - 1:
+                                    raise RuntimeError(f"分片 {part_idx} 下载失败: {exc}") from exc
+                                await asyncio.sleep(min(12.0, 1.5 * (attempt + 1)))
+                                if not active_sender.is_connected():
+                                    try:
+                                        reopened = await _open_dc_sender(client, dc_id)
+                                        try:
+                                            idx_in_list = senders.index(active_sender)
+                                            senders[idx_in_list] = reopened
+                                        except ValueError:
+                                            senders.append(reopened)
+                                        active_sender = reopened
+                                    except Exception:
+                                        logger.debug("重连分片下载连接失败，稍后重试", exc_info=True)
+
+                        part_queue.task_done()
+
+                worker_tasks = [asyncio.create_task(worker(sender)) for sender in senders]
+                try:
+                    await asyncio.gather(*worker_tasks)
+                    break
+                except FileMigrateError as exc:
+                    for wt in worker_tasks:
+                        if not wt.done():
+                            wt.cancel()
+                    await asyncio.gather(*worker_tasks, return_exceptions=True)
+                    if migrate_round == 2:
+                        raise RuntimeError(f"多次 DC 迁移后仍无法完成下载（目标 DC {exc.new_dc}）") from exc
+                    logger.info(
+                        "分片请求触发 DC 迁移：%s -> %s（已保留 %d/%d 片进度）",
+                        dc_id,
+                        exc.new_dc,
+                        bitmap.completed_part_count(),
+                        bitmap.total_parts,
+                    )
+                    dc_id = exc.new_dc
                     bitmap.save(meta_path)
-            except OSError:
-                pass
-            os.close(fd)
+                except BaseException:
+                    for wt in worker_tasks:
+                        if not wt.done():
+                            wt.cancel()
+                    await asyncio.gather(*worker_tasks, return_exceptions=True)
+                    raise
+            finally:
+                await _close_senders(senders)
+
+        if bitmap.pending_parts():
+            raise RuntimeError(f"分片下载未完成，仍缺 {len(bitmap.pending_parts())} 片")
+
+        os.fsync(fd)
+        completed_all = True
     finally:
-        await _close_senders(senders)
+        try:
+            if not completed_all:
+                os.fsync(fd)
+                bitmap.save(meta_path)
+        except OSError:
+            pass
+        os.close(fd)
 
 
 async def _sequential_download(
@@ -344,9 +424,8 @@ async def download_video_to_nas(
             )
         except asyncio.CancelledError:
             raise
-        except Exception as exc:
-            logger.warning("并发分片下载异常，自动回退顺序流下载: %s", exc)
-            # Scattered parallel chunks cannot be resumed sequentially; reset cleanly.
+        except _ParallelSetupError as exc:
+            logger.warning("并发分片初始化失败，自动回退顺序流下载: %s", exc)
             cleanup_part_files(part_path)
             use_parallel = False
 

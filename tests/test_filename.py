@@ -69,6 +69,23 @@ class FilenameTests(unittest.TestCase):
             self.assertEqual(part3, root / "clip_3.mp4.part")
             self.assertEqual(final3, root / "clip_3.mp4")
 
+    def test_allocate_unique_paths_respects_reserved_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            reserved: set[Path] = set()
+
+            p1, f1 = allocate_unique_paths(root, "album.mp4", reserved_paths=reserved)
+            self.assertEqual(f1, root / "album.mp4")
+            reserved.update({p1, f1})
+
+            # Even without touching disk, next allocation skips reserved paths.
+            p2, f2 = allocate_unique_paths(root, "album.mp4", reserved_paths=reserved)
+            self.assertEqual(f2, root / "album_2.mp4")
+            reserved.update({p2, f2})
+
+            p3, f3 = allocate_unique_paths(root, "album.mp4", reserved_paths=reserved)
+            self.assertEqual(f3, root / "album_3.mp4")
+
     def test_formatters(self) -> None:
         self.assertEqual(format_bytes(512), "512 B")
         self.assertEqual(format_bytes(2.5 * 1024**3), "2.50 GB")
