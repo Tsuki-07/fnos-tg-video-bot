@@ -149,6 +149,7 @@ def _install_telethon_and_dotenv_shims_if_needed() -> None:
             video: bool = True,
             raw_text: str = "",
             grouped_id: int | None = None,
+            fwd_from: object = None,
         ) -> None:
             self.id = id
             self.chat_id = chat_id
@@ -157,6 +158,7 @@ def _install_telethon_and_dotenv_shims_if_needed() -> None:
             self.raw_text = raw_text
             self.message = raw_text
             self.grouped_id = grouped_id
+            self.fwd_from = fwd_from
             self.edits: list[tuple[str, object]] = []
 
         async def edit(self, text: str, **kwargs: object) -> None:
@@ -256,9 +258,17 @@ from app.resume import ResumeBitmap, meta_path_for  # noqa: E402
 
 
 class _FakeEvent:
-    def __init__(self, *, sender_id: int = 1, chat_id: int = 100) -> None:
+    def __init__(
+        self,
+        *,
+        sender_id: int = 1,
+        chat_id: int = 100,
+        message: Message | None = None,
+    ) -> None:
         self.sender_id = sender_id
         self.chat_id = chat_id
+        self.message = message or Message(id=1, chat_id=chat_id, document=None)
+        self.raw_text = self.message.raw_text
         self.replies: list[Message] = []
         self._next_id = 500
 
@@ -682,6 +692,87 @@ class BotServiceAndCommandsTests(unittest.IsolatedAsyncioTestCase):
         finally:
             server.close()
             await server.wait_closed()
+
+    async def test_forwarded_album_aggregates_videos_shares_caption_and_filters_small(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = _make_config(root)
+            cfg.download_dir.mkdir(parents=True, exist_ok=True)
+            db = DownloadDB(cfg.data_dir / "tgbot.db")
+            await db.init()
+            try:
+                bot_client = _FakeClient()
+                # Filter out small videos (< 5000 B)
+                service = VideoBotService(
+                    bot_client, cfg, db, min_video_size_bytes=5000  # type: ignore[arg-type]
+                )
+                service.ALBUM_DEBOUNCE_SEC = 0.05
+
+                m1 = Message(id=101, chat_id=100, document=Document(id=301, size=20_000), raw_text="转发合集", grouped_id=888)
+                m2 = Message(id=102, chat_id=100, document=Document(id=302, size=15_000), raw_text="", grouped_id=888)
+                m3 = Message(id=103, chat_id=100, document=Document(id=303, size=1_000), raw_text="", grouped_id=888)
+                e1 = _FakeEvent(message=m1)
+                e2 = _FakeEvent(message=m2)
+                e3 = _FakeEvent(message=m3)
+
+                await service._handle_incoming_message(e1)  # type: ignore[arg-type]
+                await service._handle_incoming_message(e2)  # type: ignore[arg-type]
+                await service._handle_incoming_message(e3)  # type: ignore[arg-type]
+                await asyncio.sleep(0.15)
+
+                # Two large videos queued with shared caption; small 1000B video skipped!
+                queued = service.list_queued_tasks()
+                self.assertEqual([t.final_path.name for t in queued], ["转发合集.mp4", "转发合集_2.mp4"])
+                self.assertEqual(len(e1.replies), 1)
+                self.assertIn("入队 2 个", e1.replies[0].raw_text)
+                self.assertIn("按过滤跳过 1 个", e1.replies[0].raw_text)
+            finally:
+                await db.close()
+
+    async def test_single_forwarded_channel_video_expands_full_album_and_handles_caption_links(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = _make_config(root)
+            cfg.download_dir.mkdir(parents=True, exist_ok=True)
+            db = DownloadDB(cfg.data_dir / "tgbot.db")
+            await db.init()
+            try:
+                peer = -100123456
+                # Original channel album has 3 videos (one small)
+                channel_msgs = {
+                    (peer, 50): Message(id=50, chat_id=peer, document=Document(id=401, size=30_000), raw_text="频道相册", grouped_id=777),
+                    (peer, 51): Message(id=51, chat_id=peer, document=Document(id=402, size=25_000), raw_text="", grouped_id=777),
+                    (peer, 52): Message(id=52, chat_id=peer, document=Document(id=403, size=500), raw_text="", grouped_id=777),
+                    (peer, 99): Message(id=99, chat_id=peer, document=Document(id=499, size=40_000), raw_text="附带链接视频"),
+                }
+                bot_client = _FakeClient()
+                user_client = _FakeClient(messages=channel_msgs)
+                service = VideoBotService(
+                    bot_client, cfg, db, user_client=user_client, min_video_size_bytes=5000  # type: ignore[arg-type]
+                )
+
+                # User only forwarded 1 bubble (msg 50) from that channel album, plus a link in caption!
+                fwd_meta = types.SimpleNamespace(
+                    from_id=types.SimpleNamespace(channel_id=123456),
+                    channel_post=50,
+                )
+                fwd_msg = Message(
+                    id=200,
+                    chat_id=100,
+                    document=Document(id=401, size=30_000),
+                    raw_text="频道相册 https://t.me/c/123456/99",
+                    fwd_from=fwd_meta,
+                )
+                ev = _FakeEvent(message=fwd_msg)
+                await service._handle_incoming_message(ev)  # type: ignore[arg-type]
+
+                # Expanded 2 big videos from original album + 1 video from caption link (small 500B skipped)!
+                queued = service.list_queued_tasks()
+                fids = [t.file_unique_id for t in queued]
+                self.assertEqual(fids, ["401", "402", "499"])
+                self.assertTrue(any("检测到原频道相册" in r.raw_text for r in ev.replies))
+            finally:
+                await db.close()
 
 
 if __name__ == "__main__":

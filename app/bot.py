@@ -203,6 +203,7 @@ class VideoBotService:
     DIR_MODE_SETTING_KEY = DIR_MODE_SETTING_KEY
 
     AUTO_RETRY_DELAYS: tuple[float, ...] = (5.0, 15.0)
+    ALBUM_DEBOUNCE_SEC: float = 0.8
 
     def __init__(
         self,
@@ -243,6 +244,8 @@ class VideoBotService:
         self._reserved_by_fid: dict[str, tuple[Path, Path]] = {}
         self._in_flight_ids: set[str] = set()
         self._cancelled_ids: set[str] = set()
+        self._album_buffers: dict[tuple[int, int], list[events.NewMessage.Event]] = {}
+        self._album_timers: dict[tuple[int, int], asyncio.Task[None]] = {}
         self._workers: list[asyncio.Task[None]] = []
         self._scheduler_task: asyncio.Task[None] | None = None
         self._last_schedule_window: bool | None = None
@@ -304,34 +307,7 @@ class VideoBotService:
     def register_handlers(self) -> None:
         @self.client.on(events.NewMessage(incoming=True))
         async def on_message(event: events.NewMessage.Event) -> None:
-            sender_id = event.sender_id
-            if sender_id not in self.config.allowed_user_ids:
-                logger.warning("忽略未授权用户消息: sender_id=%s", sender_id)
-                return
-
-            text = (event.raw_text or "").strip()
-            if text.startswith("/"):
-                await handle_command(self, event, text)
-                return
-
-            if self.login_manager.is_active(sender_id):
-                await self.login_manager.handle_input(event, sender_id, text)
-                return
-
-            extracted = extract_video_document(event.message)
-            if extracted is not None:
-                await self._enqueue_video(
-                    event,
-                    event.message,
-                    self.client,
-                    "bot",
-                    extracted,
-                )
-                return
-
-            links = extract_telegram_links(text)
-            if links:
-                await self._handle_links(event, links)
+            await self._handle_incoming_message(event)
 
         @self.client.on(events.CallbackQuery())
         async def on_callback(event: events.CallbackQuery.Event) -> None:
@@ -369,6 +345,12 @@ class VideoBotService:
 
     async def stop_workers(self) -> None:
         self._shutting_down = True
+        for timer in list(self._album_timers.values()):
+            timer.cancel()
+        if self._album_timers:
+            await asyncio.gather(*self._album_timers.values(), return_exceptions=True)
+        self._album_timers.clear()
+        self._album_buffers.clear()
         if self._scheduler_task is not None:
             self._scheduler_task.cancel()
             await asyncio.gather(self._scheduler_task, return_exceptions=True)
@@ -916,6 +898,241 @@ class VideoBotService:
         self._queued_tasks[file_unique_id] = task
         await self.queue.put(task)
         return "queued"
+
+    @staticmethod
+    def _extract_forward_channel_ref(message: Message) -> tuple[int, int] | None:
+        """Extract (peer_id, channel_post_id) when a forwarded message carries channel provenance."""
+        fwd = getattr(message, "fwd_from", None)
+        if fwd is None:
+            return None
+        channel_post = getattr(fwd, "channel_post", None)
+        if not isinstance(channel_post, int) or channel_post <= 0:
+            return None
+        from_id = getattr(fwd, "from_id", None)
+        if from_id is None:
+            return None
+        channel_id = getattr(from_id, "channel_id", None)
+        if isinstance(channel_id, int) and channel_id > 0:
+            return int(f"-100{channel_id}"), channel_post
+        if isinstance(from_id, int) and from_id < 0:
+            return from_id, channel_post
+        return None
+
+    async def _handle_incoming_message(self, event: events.NewMessage.Event) -> None:
+        sender_id = event.sender_id
+        if sender_id not in self.config.allowed_user_ids:
+            logger.warning("忽略未授权用户消息: sender_id=%s", sender_id)
+            return
+
+        text = (event.raw_text or "").strip()
+        if text.startswith("/"):
+            await handle_command(self, event, text)
+            return
+
+        if self.login_manager.is_active(sender_id):
+            await self.login_manager.handle_input(event, sender_id, text)
+            return
+
+        grouped_id = getattr(event.message, "grouped_id", None)
+        if grouped_id:
+            self._buffer_album_event(event, int(grouped_id))
+            return
+
+        await self._process_single_message(event)
+
+    def _buffer_album_event(self, event: events.NewMessage.Event, grouped_id: int) -> None:
+        key = (int(event.chat_id), grouped_id)
+        self._album_buffers.setdefault(key, []).append(event)
+        existing_timer = self._album_timers.get(key)
+        if existing_timer is not None and not existing_timer.done():
+            existing_timer.cancel()
+        self._album_timers[key] = asyncio.create_task(
+            self._flush_album_after_delay(key), name=f"album-flush-{grouped_id}"
+        )
+
+    async def _flush_album_after_delay(self, key: tuple[int, int]) -> None:
+        try:
+            if self.ALBUM_DEBOUNCE_SEC > 0:
+                await asyncio.sleep(self.ALBUM_DEBOUNCE_SEC)
+        except asyncio.CancelledError:
+            return
+        album_events = self._album_buffers.pop(key, [])
+        self._album_timers.pop(key, None)
+        if not album_events or self._shutting_down:
+            return
+        album_events.sort(key=lambda ev: int(ev.message.id))
+        try:
+            await self._process_forwarded_album(album_events)
+        except Exception:
+            logger.exception("处理转发相册异常")
+
+    async def _try_expand_forwarded_channel_album(
+        self, event: events.NewMessage.Event, message: Message
+    ) -> bool:
+        """If user forwarded a single bubble from a channel album, expand all sibling videos."""
+        ref = self._extract_forward_channel_ref(message)
+        if ref is None or self.user_client is None:
+            return False
+
+        try:
+            user_client = await self.ensure_user_connected()
+            if not await user_client.is_user_authorized():
+                return False
+        except Exception:
+            return False
+
+        peer_id, channel_post = ref
+        try:
+            orig_messages = await self._collect_link_messages(
+                user_client,
+                ParsedMessageLink(raw_url="", peer=peer_id, msg_id=channel_post, single=False),
+            )
+        except Exception:
+            logger.debug("尝试展开转发消息原频道相册失败，回退常规处理", exc_info=True)
+            return False
+
+        if len(orig_messages) <= 1:
+            return False
+
+        shared_caption: str | None = None
+        video_items: list[tuple[Message, tuple[Document, str | None]]] = []
+        for msg in orig_messages:
+            cap = (getattr(msg, "raw_text", None) or getattr(msg, "message", None) or "").strip()
+            if cap and shared_caption is None:
+                shared_caption = cap
+            extracted = extract_video_document(msg)
+            if extracted is not None:
+                video_items.append((msg, extracted))
+
+        if len(video_items) <= 1:
+            return False
+
+        queued_cnt = 0
+        filtered_cnt = 0
+        dup_cnt = 0
+        for msg, extracted in video_items:
+            outcome = await self._enqueue_video(
+                event,
+                msg,
+                user_client,
+                "user",
+                extracted,
+                fallback_caption=shared_caption,
+                quiet_skip=True,
+                silent_queue_card=True,
+            )
+            if outcome == "queued":
+                queued_cnt += 1
+            elif outcome == "filtered":
+                filtered_cnt += 1
+            elif outcome == "duplicate":
+                dup_cnt += 1
+
+        summary_parts = [f"入队 {queued_cnt} 个"]
+        if dup_cnt:
+            summary_parts.append(f"跳过重复 {dup_cnt} 个")
+        if filtered_cnt:
+            summary_parts.append(f"按过滤跳过 {filtered_cnt} 个")
+        extra_hint = ""
+        if queued_cnt > 0:
+            pause_hint = "（当前已暂停，发 `/resume` 开始）" if self.rate_limiter.is_paused else ""
+            extra_hint = f"\n各视频开始下载时会自动弹出进度卡，发 `/queue` 可查看完整队列{pause_hint}。"
+        await event.reply(
+            f"📦 检测到原频道相册（共 {len(video_items)} 个视频），已自动全部补齐：{'，'.join(summary_parts)}。{extra_hint}"
+        )
+        return True
+
+    async def _process_forwarded_album(self, album_events: list[events.NewMessage.Event]) -> None:
+        if len(album_events) == 1:
+            await self._process_single_message(album_events[0])
+            return
+
+        anchor_event = album_events[0]
+        shared_caption: str | None = None
+        video_entries: list[tuple[events.NewMessage.Event, tuple[Document, str | None]]] = []
+        all_links: list[ParsedMessageLink] = []
+        seen_links: set[tuple[int | str, int, int | None]] = set()
+
+        for ev in album_events:
+            msg = ev.message
+            cap = (getattr(msg, "raw_text", None) or getattr(msg, "message", None) or "").strip()
+            if cap:
+                if shared_caption is None:
+                    shared_caption = cap
+                for link in extract_telegram_links(cap):
+                    lkey = (link.peer, link.msg_id, link.end_msg_id)
+                    if lkey not in seen_links:
+                        seen_links.add(lkey)
+                        all_links.append(link)
+            extracted = extract_video_document(msg)
+            if extracted is not None:
+                video_entries.append((ev, extracted))
+
+        if len(video_entries) == 1:
+            ev, extracted = video_entries[0]
+            await self._enqueue_video(
+                ev,
+                ev.message,
+                self.client,
+                "bot",
+                extracted,
+                fallback_caption=shared_caption,
+            )
+        elif len(video_entries) > 1:
+            queued_cnt = 0
+            filtered_cnt = 0
+            dup_cnt = 0
+            for ev, extracted in video_entries:
+                outcome = await self._enqueue_video(
+                    anchor_event,
+                    ev.message,
+                    self.client,
+                    "bot",
+                    extracted,
+                    fallback_caption=shared_caption,
+                    quiet_skip=True,
+                    silent_queue_card=True,
+                )
+                if outcome == "queued":
+                    queued_cnt += 1
+                elif outcome == "filtered":
+                    filtered_cnt += 1
+                elif outcome == "duplicate":
+                    dup_cnt += 1
+
+            summary_parts = [f"入队 {queued_cnt} 个"]
+            if dup_cnt:
+                summary_parts.append(f"跳过重复 {dup_cnt} 个")
+            if filtered_cnt:
+                summary_parts.append(f"按过滤跳过 {filtered_cnt} 个")
+            extra_hint = ""
+            if queued_cnt > 0:
+                pause_hint = "（当前已暂停，发 `/resume` 开始）" if self.rate_limiter.is_paused else ""
+                extra_hint = f"\n各视频开始下载时会自动弹出进度卡，发 `/queue` 可查看完整队列{pause_hint}。"
+            await anchor_event.reply(
+                f"📦 转发相册处理完成（共 {len(video_entries)} 个视频）：{'，'.join(summary_parts)}。{extra_hint}"
+            )
+
+        if all_links:
+            await self._handle_links(anchor_event, all_links)
+
+    async def _process_single_message(self, event: events.NewMessage.Event) -> None:
+        text = (event.raw_text or "").strip()
+        links = extract_telegram_links(text)
+        extracted = extract_video_document(event.message)
+
+        expanded = await self._try_expand_forwarded_channel_album(event, event.message)
+        if not expanded and extracted is not None:
+            await self._enqueue_video(
+                event,
+                event.message,
+                self.client,
+                "bot",
+                extracted,
+            )
+
+        if links:
+            await self._handle_links(event, links)
 
     async def _fetch_message_with_cache_refresh(
         self, user_client: TelegramClient, peer: int | str, msg_ids: int | list[int]
