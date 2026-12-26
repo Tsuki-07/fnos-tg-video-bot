@@ -774,6 +774,150 @@ class BotServiceAndCommandsTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await db.close()
 
+    async def test_rename_queued_active_and_completed_tasks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = _make_config(root)
+            cfg.download_dir.mkdir(parents=True, exist_ok=True)
+            db = DownloadDB(cfg.data_dir / "tgbot.db")
+            await db.init()
+            try:
+                bot_client = _FakeClient()
+                service = VideoBotService(bot_client, cfg, db)  # type: ignore[arg-type]
+
+                # 1) Queued task rename (moves existing .part + .meta and updates DB & card)
+                doc_q = Document(id=501, size=2048)
+                msg_q = Message(id=51, chat_id=100, document=doc_q, raw_text="原排队视频")
+                ev_q = _FakeEvent(message=msg_q)
+                await service._enqueue_video(ev_q, msg_q, bot_client, "bot", (doc_q, "old_q.mp4"))  # type: ignore[arg-type]
+                q_task = service._queued_tasks["501"]
+                q_task.part_path.write_bytes(b"partial")
+                meta_path_for(q_task.part_path).write_text("{}", encoding="utf-8")
+
+                ok, new_name, tag = await service.rename_single_task("501", "新排队名")
+                self.assertTrue(ok)
+                self.assertEqual(new_name, "新排队名.mp4")
+                self.assertEqual(tag, "queued")
+                self.assertTrue((cfg.download_dir / "新排队名.mp4.part").exists())
+                self.assertTrue(meta_path_for(cfg.download_dir / "新排队名.mp4.part").exists())
+                pending = await db.list_pending_tasks()
+                self.assertEqual(pending[0].target_filename, "新排队名.mp4")
+
+                # 2) Active mid-download rename: downloader finishes into new final_path!
+                started_evt = asyncio.Event()
+                release_evt = asyncio.Event()
+
+                async def _paused_dl(*args: object, **kwargs: object) -> Path:
+                    part_path: Path = args[3]  # type: ignore[assignment]
+                    final_path: Path = args[4]  # type: ignore[assignment]
+                    provider = kwargs.get("final_path_provider")
+                    part_path.write_bytes(b"d" * 2048)
+                    started_evt.set()
+                    await release_evt.wait()
+                    resolved = provider() if callable(provider) else final_path
+                    part_path.replace(resolved)
+                    return resolved
+
+                with patch("app.bot.download_video_to_nas", side_effect=_paused_dl):
+                    service.start_workers()
+                    try:
+                        await asyncio.wait_for(started_evt.wait(), timeout=5.0)
+                        ok_a, active_name, tag_a = await service.rename_single_task("501", "下载中改名")
+                        self.assertTrue(ok_a)
+                        self.assertEqual(active_name, "下载中改名.mp4")
+                        self.assertEqual(tag_a, "active")
+                        # Active .part path stayed untouched while final_path updated!
+                        self.assertEqual(service._active_tasks["501"].part_path.name, "新排队名.mp4.part")
+                        self.assertEqual(service._active_tasks["501"].final_path.name, "下载中改名.mp4")
+
+                        release_evt.set()
+                        await asyncio.wait_for(service.queue.join(), timeout=5.0)
+                    finally:
+                        await service.stop_workers()
+
+                self.assertTrue((cfg.download_dir / "下载中改名.mp4").exists())
+                rec = await db.get_by_unique_id("501")
+                self.assertIsNotNone(rec)
+                assert rec is not None
+                self.assertEqual(rec.file_name, "下载中改名.mp4")
+
+                # 3) Post-completion rename on NAS + DB
+                ok_c, done_name, tag_c = await service.rename_single_task("501", "完成后再改名")
+                self.assertTrue(ok_c)
+                self.assertEqual(done_name, "完成后再改名.mp4")
+                self.assertEqual(tag_c, "completed")
+                self.assertTrue((cfg.download_dir / "完成后再改名.mp4").exists())
+                self.assertFalse((cfg.download_dir / "下载中改名.mp4").exists())
+                rec2 = await db.get_by_unique_id("501")
+                assert rec2 is not None
+                self.assertEqual(rec2.file_name, "完成后再改名.mp4")
+            finally:
+                await db.close()
+
+    async def test_batch_rename_order_reverse_and_multiline_with_mixed_states(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = _make_config(root)
+            cfg.download_dir.mkdir(parents=True, exist_ok=True)
+            db = DownloadDB(cfg.data_dir / "tgbot.db")
+            await db.init()
+            try:
+                bot_client = _FakeClient()
+                service = VideoBotService(bot_client, cfg, db)  # type: ignore[arg-type]
+                service.ALBUM_DEBOUNCE_SEC = 0.03
+
+                # Forward 2-video album in order msg 601 (part 1), msg 602 (part 2)
+                m1 = Message(id=601, chat_id=100, document=Document(id=701, size=10_000), raw_text="合集原名", grouped_id=909)
+                m2 = Message(id=602, chat_id=100, document=Document(id=702, size=12_000), raw_text="", grouped_id=909)
+                e1 = _FakeEvent(message=m1)
+                e2 = _FakeEvent(message=m2)
+                await service._handle_incoming_message(e1)  # type: ignore[arg-type]
+                await service._handle_incoming_message(e2)  # type: ignore[arg-type]
+                await asyncio.sleep(0.1)
+
+                # Batch summary registered a BatchGroup with 2 items
+                self.assertEqual(len(service._batches), 1)
+                batch_id = next(iter(service._batches.keys()))
+
+                # Simulate video 1 already finished on disk while video 2 is still queued
+                t1 = service._queued_tasks.pop("701")
+                service._in_flight_ids.discard("701")
+                service._release_paths("701")
+                t1.final_path.write_bytes(b"v1")
+                await db.record_download("701", t1.final_path.name, str(t1.final_path), 2)
+                await db.remove_pending_task("701")
+
+                # 1) Normal batch rename -> _1, _2
+                ok, res, err = await service.rename_batch_tasks(batch_id, "海贼王剧场版")
+                self.assertTrue(ok, err)
+                self.assertEqual([r[1] for r in res], ["海贼王剧场版_1.mp4", "海贼王剧场版_2.mp4"])
+                self.assertTrue((cfg.download_dir / "海贼王剧场版_1.mp4").exists())
+                self.assertEqual(service._queued_tasks["702"].final_path.name, "海贼王剧场版_2.mp4")
+
+                # 2) Reverse batch rename -> swaps _1 <-> _2 cleanly without _2_2!
+                ok_rev, res_rev, err_rev = await service.rename_batch_tasks(batch_id, "倒序 海贼王剧场版")
+                self.assertTrue(ok_rev, err_rev)
+                self.assertEqual([r[1] for r in res_rev], ["海贼王剧场版_2.mp4", "海贼王剧场版_1.mp4"])
+                self.assertTrue((cfg.download_dir / "海贼王剧场版_2.mp4").exists())
+                self.assertEqual(service._queued_tasks["702"].final_path.name, "海贼王剧场版_1.mp4")
+
+                # 3) Multi-line per-item rename
+                ok_ml, res_ml, err_ml = await service.rename_batch_tasks(batch_id, "上集\n下集")
+                self.assertTrue(ok_ml, err_ml)
+                self.assertEqual([r[1] for r in res_ml], ["上集.mp4", "下集.mp4"])
+                self.assertTrue((cfg.download_dir / "上集.mp4").exists())
+                self.assertEqual(service._queued_tasks["702"].final_path.name, "下集.mp4")
+
+                # 4) /cancel cancels active rename state
+                from app.bot import RenameState
+                service._rename_states[1] = RenameState(kind="batch", target_id=batch_id)
+                cancel_ev = _FakeEvent()
+                await handle_command(service, cancel_ev, "/cancel")  # type: ignore[arg-type]
+                self.assertNotIn(1, service._rename_states)
+                self.assertIn("已取消修改文件名", cancel_ev.replies[0].raw_text)
+            finally:
+                await db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -9,6 +9,7 @@ from pathlib import Path
 
 from app.filename import (
     allocate_unique_paths,
+    build_renamed_filename,
     build_target_filename,
     extract_caption_title,
     format_bytes,
@@ -125,6 +126,24 @@ class FilenameTests(unittest.TestCase):
         self.assertEqual(sanitize_subdir_name("../secret/dir"), "secret_dir")
         self.assertEqual(sanitize_subdir_name("  动漫收藏  "), "动漫收藏")
         self.assertEqual(sanitize_subdir_name("..."), "未分类")
+
+    def test_build_renamed_filename(self) -> None:
+        self.assertEqual(build_renamed_filename("新名字", "old.mkv"), "新名字.mkv")
+        # Dots inside title are not mistaken for video extensions
+        self.assertEqual(build_renamed_filename("电影.2026.4K", "clip.mp4"), "电影.2026.4K.mp4")
+        # Explicit video extension does not duplicate
+        self.assertEqual(build_renamed_filename("剧场版.mp4", "clip.mp4"), "剧场版.mp4")
+        # Batch suffixing
+        self.assertEqual(
+            build_renamed_filename("海贼王:剧场版", "clip.mp4", suffix_index=1),
+            "海贼王_剧场版_1.mp4",
+        )
+        self.assertEqual(
+            build_renamed_filename("海贼王.mkv", "clip.mp4", suffix_index=2),
+            "海贼王_2.mkv",
+        )
+        with self.assertRaises(ValueError):
+            build_renamed_filename("   ", "clip.mp4")
 
 
 if __name__ == "__main__":

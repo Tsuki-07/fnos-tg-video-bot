@@ -178,6 +178,20 @@ class DownloadDB:
         )
         await conn.commit()
 
+    async def update_download_path(
+        self, file_unique_id: str, file_name: str, saved_path: str
+    ) -> None:
+        conn = self._require_conn()
+        await conn.execute(
+            """
+            UPDATE downloads
+            SET file_name = ?, saved_path = ?
+            WHERE file_unique_id = ?
+            """,
+            (file_name, saved_path, file_unique_id),
+        )
+        await conn.commit()
+
     async def list_recent(self, limit: int = 10) -> list[DownloadRecord]:
         conn = self._require_conn()
         async with conn.execute(
@@ -323,6 +337,24 @@ class DownloadDB:
             WHERE file_unique_id = ?
             """,
             (reply_chat_id, status_msg_id, file_unique_id),
+        )
+        await conn.commit()
+
+    async def update_pending_paths(
+        self,
+        file_unique_id: str,
+        target_filename: str,
+        part_path: str,
+        final_path: str,
+    ) -> None:
+        conn = self._require_conn()
+        await conn.execute(
+            """
+            UPDATE pending_tasks
+            SET target_filename = ?, part_path = ?, final_path = ?
+            WHERE file_unique_id = ?
+            """,
+            (target_filename, part_path, final_path, file_unique_id),
         )
         await conn.commit()
 

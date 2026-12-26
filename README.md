@@ -20,7 +20,7 @@
   - Shared async token-bucket limiter across all concurrent tasks and chunk workers.
   - Adjust speed on the fly with `/limit 5M`, `/limit 800K`, `/limit 20Mbps`, or `/limit 0` (persisted across restarts).
   - Schedule automatic peak/off-peak throttling with `/schedule 20:00-01:00 2M` (supports overnight wrap-around windows).
-- **Interactive Task Control & Auto-Recovery**: Inline **`❌ Cancel`** button on active cards, anti-spam batch summary for multi-video albums/ranges, `/queue` inspector, `/pause` (live card status refresh) / `/resume` / `/cancel_all`, automatic resume-preserving backoff retries (2 attempts) on transient network blips plus a persistent inline **`🔄 Retry`** button, and auto-registered Telegram slash command menu.
+- **Interactive Task Control, Live Renaming & Auto-Recovery**: Inline **`✏️ Rename`** and **`❌ Cancel`** buttons on every queued/active card (rename safely while queued, mid-download, or even right after completion); forwarded multi-video albums aggregate in display order with size/duration previews and a **`✏️ Batch Rename`** button (auto `_1`, `_2`, plus `reverse <name>` or per-line naming); `/queue` inspector, `/pause` (live card status refresh) / `/resume` / `/cancel_all`, automatic resume-preserving backoff retries (2 attempts) plus a persistent inline **`🔄 Retry`** button, and auto-registered Telegram slash command menu.
 - **Proxy & Telegram Latency Diagnostics (`/ping`)**: Probe proxy TCP reachability, Bot/Userbot MTProto DC RTT (min/avg/max), and live aggregate download speed.
 - **Smart Caption Naming & Flexible Folder Modes**:
   - Automatically extracts clean titles from message captions when videos lack descriptive filenames (e.g. `video.mp4`, `IMG_1234.mp4`, numeric IDs).

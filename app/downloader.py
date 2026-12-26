@@ -488,7 +488,8 @@ async def download_video_to_nas(
     on_progress: ProgressCallback | None = None,
     rate_limiter: AsyncRateLimiter | None = None,
     resume: bool = True,
-) -> None:
+    final_path_provider: Callable[[], Path] | None = None,
+) -> Path:
     """Download a Telegram video to a .part file with resume support, then atomically rename."""
     part_path.parent.mkdir(parents=True, exist_ok=True)
     uid = file_unique_id or str(doc.id)
@@ -535,9 +536,12 @@ async def download_video_to_nas(
         cleanup_part_files(part_path)
         raise IOError(f"文件大小校验不一致：期望 {doc.size} B，实际 {actual_size} B")
 
-    os.replace(part_path, final_path)
+    resolved_final = final_path_provider() if final_path_provider is not None else final_path
+    resolved_final.parent.mkdir(parents=True, exist_ok=True)
+    os.replace(part_path, resolved_final)
     try:
         if meta_path.exists():
             meta_path.unlink()
     except OSError:
         pass
+    return resolved_final

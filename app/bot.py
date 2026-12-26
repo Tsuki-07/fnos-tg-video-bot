@@ -28,6 +28,7 @@ from app.downloader import CHUNK_SIZE, download_video_to_nas
 from app.filename import (
     VIDEO_EXTENSIONS,
     allocate_unique_paths,
+    build_renamed_filename,
     build_target_filename,
     format_bytes,
     format_duration,
@@ -41,6 +42,7 @@ from app.resume import (
     cleanup_part_files,
     get_resumed_bytes,
     matches_part_owner,
+    meta_path_for,
 )
 from app.scheduler import SpeedSchedule
 
@@ -75,6 +77,26 @@ class ActiveProgressState:
     downloaded: int = 0
     total: int = 0
     speed_bps: float = 0.0
+
+
+@dataclass
+class RenameState:
+    kind: str  # "single" | "batch"
+    target_id: str  # file_unique_id or batch_id
+
+
+@dataclass
+class BatchItem:
+    file_unique_id: str
+    filename: str
+    file_size: int
+    duration_sec: float
+
+
+@dataclass
+class BatchGroup:
+    batch_id: str
+    items: list[BatchItem]
 
 
 class SpeedSmoother:
@@ -161,7 +183,17 @@ def _render_progress_bar(ratio: float, width: int = 12) -> str:
 
 
 def _cancel_buttons(file_unique_id: str) -> list[list[Button]]:
-    return [[Button.inline("❌ 取消下载", data=f"cancel:{file_unique_id}".encode("utf-8"))]]
+    """Inline action row for queued and active download cards (rename + cancel)."""
+    return [
+        [
+            Button.inline("✏️ 改名", data=f"rename:{file_unique_id}".encode("utf-8")),
+            Button.inline("❌ 取消下载", data=f"cancel:{file_unique_id}".encode("utf-8")),
+        ]
+    ]
+
+
+def _batch_rename_buttons(batch_id: str) -> list[list[Button]]:
+    return [[Button.inline("✏️ 批量改名（自动 _1, _2）", data=f"rename_batch:{batch_id}".encode("utf-8"))]]
 
 
 def _retry_buttons(file_unique_id: str) -> list[list[Button]]:
@@ -239,13 +271,17 @@ class VideoBotService:
         self.active_files: dict[str, str] = {}
         self._active_tasks: dict[str, VideoTask] = {}
         self._active_progress: dict[str, ActiveProgressState] = {}
-        self._active_download_tasks: dict[str, asyncio.Task[None]] = {}
+        self._active_download_tasks: dict[str, asyncio.Task[Any]] = {}
         self._queued_tasks: dict[str, VideoTask] = {}
         self._reserved_by_fid: dict[str, tuple[Path, Path]] = {}
         self._in_flight_ids: set[str] = set()
         self._cancelled_ids: set[str] = set()
         self._album_buffers: dict[tuple[int, int], list[events.NewMessage.Event]] = {}
         self._album_timers: dict[tuple[int, int], asyncio.Task[None]] = {}
+        self._rename_states: dict[int, RenameState] = {}
+        self._batches: dict[str, BatchGroup] = {}
+        self._batch_seq: int = 0
+        self._completed_status_messages: dict[str, Message] = {}
         self._workers: list[asyncio.Task[None]] = []
         self._scheduler_task: asyncio.Task[None] | None = None
         self._last_schedule_window: bool | None = None
@@ -334,6 +370,15 @@ class VideoBotService:
                     await event.answer("找不到该失败记录（可能已重试或过期）", alert=True)
                 else:
                     await event.answer(outcome, alert=True)
+                return
+            if data.startswith("rename:"):
+                fid = data.split(":", 1)[1]
+                await self._start_single_rename(event, fid)
+                return
+            if data.startswith("rename_batch:"):
+                batch_id = data.split(":", 1)[1]
+                await self._start_batch_rename(event, batch_id)
+                return
 
     def start_workers(self) -> None:
         self._shutting_down = False
@@ -918,6 +963,434 @@ class VideoBotService:
             return from_id, channel_post
         return None
 
+    def cancel_rename(self, sender_id: int) -> bool:
+        return self._rename_states.pop(sender_id, None) is not None
+
+    def _register_batch(self, items: list[BatchItem]) -> BatchGroup:
+        self._batch_seq += 1
+        batch_id = f"b{self._batch_seq}"
+        group = BatchGroup(batch_id=batch_id, items=list(items))
+        self._batches[batch_id] = group
+        while len(self._batches) > 60:
+            oldest = next(iter(self._batches))
+            self._batches.pop(oldest, None)
+        return group
+
+    def _remember_completed_card(self, fid: str, message: Message | None) -> None:
+        if message is None:
+            return
+        self._completed_status_messages[fid] = message
+        while len(self._completed_status_messages) > 60:
+            oldest = next(iter(self._completed_status_messages))
+            self._completed_status_messages.pop(oldest, None)
+
+    def _current_display_name(self, fid: str, fallback: str) -> str:
+        active = self._active_tasks.get(fid)
+        if active is not None:
+            return active.final_path.name
+        queued = self._queued_tasks.get(fid)
+        if queued is not None:
+            return queued.final_path.name
+        return fallback
+
+    def _format_batch_items_preview(self, items: list[BatchItem], *, max_show: int = 10) -> str:
+        lines: list[str] = []
+        for idx, item in enumerate(items[:max_show], start=1):
+            cur_name = self._current_display_name(item.file_unique_id, item.filename)
+            dur = f" · {format_duration(item.duration_sec)}" if item.duration_sec > 0 else ""
+            lines.append(f"  {idx}. `{cur_name}`（{format_bytes(item.file_size)}{dur}）")
+        if len(items) > max_show:
+            lines.append(f"  … 等共 {len(items)} 个视频")
+        return "\n".join(lines)
+
+    async def _reply_batch_summary(
+        self,
+        event: events.NewMessage.Event,
+        header: str,
+        queued_items: list[BatchItem],
+        *,
+        dup_cnt: int,
+        filtered_cnt: int,
+        silent_cards: bool,
+    ) -> None:
+        summary_parts = [f"入队 {len(queued_items)} 个"]
+        if dup_cnt:
+            summary_parts.append(f"跳过重复 {dup_cnt} 个")
+        if filtered_cnt:
+            summary_parts.append(f"按过滤跳过 {filtered_cnt} 个")
+
+        lines = [f"{header}：{'，'.join(summary_parts)}。"]
+        buttons: list[list[Button]] | None = None
+        if queued_items:
+            lines.append(self._format_batch_items_preview(queued_items))
+            if silent_cards:
+                pause_hint = "（当前已暂停，发 `/resume` 开始）" if self.rate_limiter.is_paused else ""
+                lines.append(
+                    f"各视频开始下载时会自动弹出进度卡，发 `/queue` 可查看完整队列{pause_hint}。"
+                )
+            if len(queued_items) >= 2:
+                group = self._register_batch(queued_items)
+                buttons = _batch_rename_buttons(group.batch_id)
+            else:
+                buttons = _cancel_buttons(queued_items[0].file_unique_id)
+
+        await event.reply("\n".join(lines), buttons=buttons)
+
+    def _allocate_final_only(
+        self,
+        target_dir: Path,
+        desired_name: str,
+        *,
+        reserved_paths: set[Path],
+        ignore_existing_path: Path | None = None,
+    ) -> Path:
+        """Allocate a unique final_path without touching an active task's .part file."""
+        target_dir.mkdir(parents=True, exist_ok=True)
+        parsed = Path(desired_name)
+        stem, suffix = parsed.stem, parsed.suffix
+        norm_reserved = {os.path.normcase(os.path.abspath(str(p))) for p in reserved_paths}
+        norm_ignore = (
+            os.path.normcase(os.path.abspath(str(ignore_existing_path)))
+            if ignore_existing_path is not None
+            else None
+        )
+        candidate = target_dir / desired_name
+        counter = 2
+        while True:
+            cand_norm = os.path.normcase(os.path.abspath(str(candidate)))
+            exists_conflict = candidate.exists() and cand_norm != norm_ignore
+            if not exists_conflict and cand_norm not in norm_reserved:
+                return candidate
+            candidate = target_dir / f"{stem}_{counter}{suffix}"
+            counter += 1
+
+    async def _start_single_rename(
+        self, event: events.CallbackQuery.Event, file_unique_id: str
+    ) -> None:
+        cur_name: str | None = None
+        state_label = ""
+        if file_unique_id in self._active_tasks:
+            cur_name = self._active_tasks[file_unique_id].final_path.name
+            state_label = "下载中"
+        elif file_unique_id in self._queued_tasks:
+            cur_name = self._queued_tasks[file_unique_id].final_path.name
+            state_label = "排队中"
+        else:
+            existing = await self.db.get_by_unique_id(file_unique_id)
+            if existing and Path(existing.saved_path).exists():
+                cur_name = existing.file_name
+                state_label = "已完成"
+
+        if cur_name is None:
+            await event.answer("该任务不存在或已取消", alert=True)
+            return
+
+        self._rename_states[event.sender_id] = RenameState(kind="single", target_id=file_unique_id)
+        await event.answer("请直接发送新文件名")
+        await self.client.send_message(
+            event.chat_id,
+            f"✏️ **修改文件名**（{state_label}）\n"
+            f"当前：`{cur_name}`\n\n"
+            "请直接回复新的视频名称（无需写扩展名，自动保留原格式；发送 `/cancel` 取消）：",
+        )
+
+    async def _start_batch_rename(
+        self, event: events.CallbackQuery.Event, batch_id: str
+    ) -> None:
+        group = self._batches.get(batch_id)
+        if group is None or not group.items:
+            await event.answer("该批次记录已过期（重启后会清空批次索引）", alert=True)
+            return
+
+        self._rename_states[event.sender_id] = RenameState(kind="batch", target_id=batch_id)
+        await event.answer("请回复批量命名模板")
+        preview = self._format_batch_items_preview(group.items)
+        await self.client.send_message(
+            event.chat_id,
+            f"✏️ **批量修改文件名**（共 {len(group.items)} 个视频，按原消息显示顺序编号）\n"
+            f"{preview}\n\n"
+            "回复方式：\n"
+            "• 直接发名称（如 `海贼王剧场版`）→ 自动命名为 `海贼王剧场版_1`、`海贼王剧场版_2`...\n"
+            "• 若频道顺序发反了，发 `倒序 海贼王剧场版` → 自动反向编号\n"
+            f"• 或分行发送 {len(group.items)} 个名字（每行一个）→ 逐一精确命名\n"
+            "发送 `/cancel` 取消。",
+        )
+
+    async def rename_single_task(
+        self,
+        file_unique_id: str,
+        new_title: str,
+        *,
+        suffix_index: int | None = None,
+        extra_excluded_fids: set[str] | None = None,
+        extra_reserved_paths: set[Path] | None = None,
+        staged_completed_path: Path | None = None,
+    ) -> tuple[bool, str, str]:
+        """Rename an active, queued, or already-completed video cleanly.
+
+        Returns (ok, final_filename, state_tag).
+        """
+        excluded = {file_unique_id} | (extra_excluded_fids or set())
+        reserved = self._all_reserved_paths()
+        for efid in excluded:
+            pair = self._reserved_by_fid.get(efid)
+            if pair is not None:
+                reserved.discard(pair[0])
+                reserved.discard(pair[1])
+        if extra_reserved_paths:
+            reserved.update(extra_reserved_paths)
+
+        # 1) Actively downloading: keep live .part path untouched, only redirect final_path!
+        active = self._active_tasks.get(file_unique_id)
+        if active is not None:
+            desired_name = build_renamed_filename(
+                new_title, active.final_path.name, suffix_index=suffix_index
+            )
+            if desired_name == active.final_path.name and extra_reserved_paths is None:
+                return True, active.final_path.name, "unchanged"
+            new_final = self._allocate_final_only(
+                active.final_path.parent,
+                desired_name,
+                reserved_paths=reserved,
+                ignore_existing_path=active.final_path,
+            )
+            active.final_path = new_final
+            active.target_filename = new_final.name
+            self.active_files[file_unique_id] = new_final.name
+            self._reserve_paths(file_unique_id, active.part_path, new_final)
+            await self.db.update_pending_paths(
+                file_unique_id, new_final.name, str(active.part_path), str(new_final)
+            )
+            prog = self._active_progress.get(file_unique_id)
+            if active.status_message is not None and prog is not None:
+                text = self._build_progress_text(
+                    new_final.name,
+                    prog.downloaded,
+                    prog.total or active.doc.size or 1,
+                    prog.speed_bps,
+                )
+                await safe_edit_message(
+                    active.status_message, text, buttons=_cancel_buttons(file_unique_id)
+                )
+            return True, new_final.name, "active"
+
+        # 2) Queued: move any existing .part/.meta cleanly and update queued card.
+        queued = self._queued_tasks.get(file_unique_id)
+        if queued is not None:
+            desired_name = build_renamed_filename(
+                new_title, queued.final_path.name, suffix_index=suffix_index
+            )
+            if desired_name == queued.final_path.name and extra_reserved_paths is None:
+                return True, queued.final_path.name, "unchanged"
+            new_part, new_final = allocate_unique_paths(
+                queued.final_path.parent, desired_name, reserved_paths=reserved
+            )
+            if queued.part_path != new_part and queued.part_path.exists():
+                os.replace(queued.part_path, new_part)
+                old_meta = meta_path_for(queued.part_path)
+                if old_meta.exists():
+                    os.replace(old_meta, meta_path_for(new_part))
+            queued.part_path = new_part
+            queued.final_path = new_final
+            queued.target_filename = new_final.name
+            self._reserve_paths(file_unique_id, new_part, new_final)
+            await self.db.update_pending_paths(
+                file_unique_id, new_final.name, str(new_part), str(new_final)
+            )
+            if queued.status_message is not None:
+                subdir_hint = f"\n📂 目录：`{queued.subdir}`" if queued.subdir else ""
+                pause_hint = (
+                    "\n⏸️ 当前处于暂停状态，发 `/resume` 后开始下载。"
+                    if self.rate_limiter.is_paused
+                    else ""
+                )
+                await safe_edit_message(
+                    queued.status_message,
+                    f"⏳ 排队等待中（已改名）：\n"
+                    f"📄 文件：`{new_final.name}`{subdir_hint}\n"
+                    f"📦 大小：{format_bytes(queued.doc.size)}{pause_hint}",
+                    buttons=_cancel_buttons(file_unique_id),
+                )
+            return True, new_final.name, "queued"
+
+        # 3) Already completed on NAS: rename finished file on disk + update SQLite downloads.
+        existing = await self.db.get_by_unique_id(file_unique_id)
+        src_path = staged_completed_path or (Path(existing.saved_path) if existing else None)
+        if existing is not None and src_path is not None and src_path.exists():
+            orig_name = existing.file_name
+            desired_name = build_renamed_filename(
+                new_title, orig_name, suffix_index=suffix_index
+            )
+            target_dir = Path(existing.saved_path).parent
+            new_final = self._allocate_final_only(
+                target_dir,
+                desired_name,
+                reserved_paths=reserved,
+                ignore_existing_path=src_path,
+            )
+            if src_path != new_final:
+                os.replace(src_path, new_final)
+            await self.db.update_download_path(file_unique_id, new_final.name, str(new_final))
+            done_msg = self._completed_status_messages.get(file_unique_id)
+            if done_msg is not None:
+                await safe_edit_message(
+                    done_msg,
+                    f"✅ **已保存到飞牛 NAS**（已改名）\n"
+                    f"📄 文件：`{new_final.name}`\n"
+                    f"📦 大小：{format_bytes(existing.file_size)}\n"
+                    f"📁 路径：`{self._display_path(new_final)}`",
+                    buttons=None,
+                )
+            return True, new_final.name, "completed"
+
+        return False, "", "not_found"
+
+    async def rename_batch_tasks(
+        self, batch_id: str, raw_input: str
+    ) -> tuple[bool, list[tuple[int, str, str]], str]:
+        """Batch-rename all videos in a batch group to _1, _2, ... (supports reverse or per-line).
+
+        Returns (ok, [(index, new_name, state_tag), ...], error_msg).
+        """
+        group = self._batches.get(batch_id)
+        if group is None or not group.items:
+            return False, [], "该批次记录已过期"
+
+        lines = [ln.strip() for ln in raw_input.splitlines() if ln.strip()]
+        if not lines:
+            return False, [], "新名称不能为空"
+
+        total = len(group.items)
+        plan: list[tuple[BatchItem, str, int | None]] = []
+        if len(lines) == total and total > 1:
+            for item, line_name in zip(group.items, lines):
+                plan.append((item, line_name, None))
+        else:
+            single_text = " ".join(lines).strip()
+            reversed_order = False
+            for prefix in ("倒序 ", "倒序:", "倒序：", "反序 ", "反序:", "反序：", "reverse ", "reverse:"):
+                if single_text.lower().startswith(prefix):
+                    reversed_order = True
+                    single_text = single_text[len(prefix) :].strip()
+                    break
+            if not single_text:
+                return False, [], "请在 `倒序` 后面填写新的视频名称"
+            for idx, item in enumerate(group.items):
+                part_num = (total - idx) if reversed_order else (idx + 1)
+                plan.append((item, single_text, part_num))
+
+        # Validate every target filename before mutating anything on disk.
+        for item, title, part_num in plan:
+            try:
+                build_renamed_filename(title, item.filename, suffix_index=part_num)
+            except ValueError as exc:
+                return False, [], str(exc)
+
+        batch_fids = {item.file_unique_id for item in group.items}
+
+        # Stage already-completed files to temporary names so in-place swaps (_1 <-> _2) never collide.
+        staged_completed: dict[str, tuple[Path, Path]] = {}
+        try:
+            for item, _, _ in plan:
+                fid = item.file_unique_id
+                if fid in self._active_tasks or fid in self._queued_tasks:
+                    continue
+                existing = await self.db.get_by_unique_id(fid)
+                if existing and Path(existing.saved_path).exists():
+                    old_path = Path(existing.saved_path)
+                    tmp_path = old_path.with_name(f".{old_path.name}.renaming.{fid}")
+                    os.replace(old_path, tmp_path)
+                    staged_completed[fid] = (tmp_path, old_path)
+
+            assigned_paths: set[Path] = set()
+            results: list[tuple[int, str, str]] = []
+            for idx, (item, title, part_num) in enumerate(plan, start=1):
+                fid = item.file_unique_id
+                staged_tmp = staged_completed[fid][0] if fid in staged_completed else None
+                ok, new_name, state_tag = await self.rename_single_task(
+                    fid,
+                    title,
+                    suffix_index=part_num,
+                    extra_excluded_fids=batch_fids,
+                    extra_reserved_paths=assigned_paths,
+                    staged_completed_path=staged_tmp,
+                )
+                if ok:
+                    staged_completed.pop(fid, None)
+                    item.filename = new_name
+                    # Record newly claimed paths so later items in this batch never collide.
+                    pair = self._reserved_by_fid.get(fid)
+                    if pair is not None:
+                        assigned_paths.update(pair)
+                    else:
+                        rec = await self.db.get_by_unique_id(fid)
+                        if rec:
+                            assigned_paths.add(Path(rec.saved_path))
+                    results.append((idx, new_name, state_tag))
+                else:
+                    results.append((idx, item.filename, state_tag))
+            return True, results, ""
+        except Exception as exc:
+            # Roll back any un-applied staged completed files on unexpected error.
+            for tmp_path, old_path in staged_completed.values():
+                try:
+                    if tmp_path.exists() and not old_path.exists():
+                        os.replace(tmp_path, old_path)
+                except OSError:
+                    pass
+            return False, [], str(exc)
+
+    async def _handle_rename_input(
+        self, event: events.NewMessage.Event, sender_id: int, text: str
+    ) -> None:
+        state = self._rename_states.pop(sender_id, None)
+        if state is None:
+            return
+
+        if state.kind == "single":
+            try:
+                ok, new_name, state_tag = await self.rename_single_task(state.target_id, text)
+            except ValueError as exc:
+                self._rename_states[sender_id] = state
+                await event.reply(f"⚠️ {exc}，请重新输入或发送 `/cancel` 取消。")
+                return
+            except Exception as exc:
+                await event.reply(f"❌ 改名失败：`{exc}`")
+                return
+
+            if not ok:
+                await event.reply("⚠️ 该任务已取消或不存在，未能修改文件名。")
+                return
+            tag_map = {
+                "active": "下载中（完成后将保存为新名）",
+                "queued": "排队中",
+                "completed": "已完成（NAS 文件已同步重命名）",
+                "unchanged": "文件名未变化",
+            }
+            await event.reply(f"✅ **已改名**：`{new_name}`（{tag_map.get(state_tag, state_tag)}）")
+            return
+
+        ok, results, err = await self.rename_batch_tasks(state.target_id, text)
+        if not ok:
+            if err != "该批次记录已过期":
+                self._rename_states[sender_id] = state
+                await event.reply(f"⚠️ {err}，请重新输入或发送 `/cancel` 取消。")
+            else:
+                await event.reply(f"⚠️ {err}。")
+            return
+
+        state_zh = {
+            "active": "下载中",
+            "queued": "排队中",
+            "completed": "已同步重命名",
+            "unchanged": "未变",
+            "not_found": "已取消/跳过",
+        }
+        lines = ["✅ **批量改名完成**："]
+        for idx, new_name, tag in results:
+            lines.append(f"  {idx}. `{new_name}`（{state_zh.get(tag, tag)}）")
+        await event.reply("\n".join(lines))
+
     async def _handle_incoming_message(self, event: events.NewMessage.Event) -> None:
         sender_id = event.sender_id
         if sender_id not in self.config.allowed_user_ids:
@@ -934,6 +1407,14 @@ class VideoBotService:
             return
 
         grouped_id = getattr(event.message, "grouped_id", None)
+        if sender_id in self._rename_states:
+            # If user forwards a video/album or sends a t.me link instead of a title, cancel rename cleanly.
+            if grouped_id or extract_video_document(event.message) is not None or extract_telegram_links(text):
+                self._rename_states.pop(sender_id, None)
+            else:
+                await self._handle_rename_input(event, sender_id, text)
+                return
+
         if grouped_id:
             self._buffer_album_event(event, int(grouped_id))
             return
@@ -1007,10 +1488,12 @@ class VideoBotService:
         if len(video_items) <= 1:
             return False
 
-        queued_cnt = 0
+        queued_items: list[BatchItem] = []
         filtered_cnt = 0
         dup_cnt = 0
         for msg, extracted in video_items:
+            doc, _ = extracted
+            fid = str(doc.id)
             outcome = await self._enqueue_video(
                 event,
                 msg,
@@ -1022,23 +1505,26 @@ class VideoBotService:
                 silent_queue_card=True,
             )
             if outcome == "queued":
-                queued_cnt += 1
+                queued_items.append(
+                    BatchItem(
+                        file_unique_id=fid,
+                        filename=self._current_display_name(fid, f"{fid}.mp4"),
+                        file_size=int(doc.size),
+                        duration_sec=extract_video_duration(doc),
+                    )
+                )
             elif outcome == "filtered":
                 filtered_cnt += 1
             elif outcome == "duplicate":
                 dup_cnt += 1
 
-        summary_parts = [f"入队 {queued_cnt} 个"]
-        if dup_cnt:
-            summary_parts.append(f"跳过重复 {dup_cnt} 个")
-        if filtered_cnt:
-            summary_parts.append(f"按过滤跳过 {filtered_cnt} 个")
-        extra_hint = ""
-        if queued_cnt > 0:
-            pause_hint = "（当前已暂停，发 `/resume` 开始）" if self.rate_limiter.is_paused else ""
-            extra_hint = f"\n各视频开始下载时会自动弹出进度卡，发 `/queue` 可查看完整队列{pause_hint}。"
-        await event.reply(
-            f"📦 检测到原频道相册（共 {len(video_items)} 个视频），已自动全部补齐：{'，'.join(summary_parts)}。{extra_hint}"
+        await self._reply_batch_summary(
+            event,
+            f"📦 检测到原频道相册（共 {len(video_items)} 个视频），已自动全部补齐",
+            queued_items,
+            dup_cnt=dup_cnt,
+            filtered_cnt=filtered_cnt,
+            silent_cards=True,
         )
         return True
 
@@ -1079,10 +1565,12 @@ class VideoBotService:
                 fallback_caption=shared_caption,
             )
         elif len(video_entries) > 1:
-            queued_cnt = 0
+            queued_items: list[BatchItem] = []
             filtered_cnt = 0
             dup_cnt = 0
             for ev, extracted in video_entries:
+                doc, _ = extracted
+                fid = str(doc.id)
                 outcome = await self._enqueue_video(
                     anchor_event,
                     ev.message,
@@ -1094,23 +1582,26 @@ class VideoBotService:
                     silent_queue_card=True,
                 )
                 if outcome == "queued":
-                    queued_cnt += 1
+                    queued_items.append(
+                        BatchItem(
+                            file_unique_id=fid,
+                            filename=self._current_display_name(fid, f"{fid}.mp4"),
+                            file_size=int(doc.size),
+                            duration_sec=extract_video_duration(doc),
+                        )
+                    )
                 elif outcome == "filtered":
                     filtered_cnt += 1
                 elif outcome == "duplicate":
                     dup_cnt += 1
 
-            summary_parts = [f"入队 {queued_cnt} 个"]
-            if dup_cnt:
-                summary_parts.append(f"跳过重复 {dup_cnt} 个")
-            if filtered_cnt:
-                summary_parts.append(f"按过滤跳过 {filtered_cnt} 个")
-            extra_hint = ""
-            if queued_cnt > 0:
-                pause_hint = "（当前已暂停，发 `/resume` 开始）" if self.rate_limiter.is_paused else ""
-                extra_hint = f"\n各视频开始下载时会自动弹出进度卡，发 `/queue` 可查看完整队列{pause_hint}。"
-            await anchor_event.reply(
-                f"📦 转发相册处理完成（共 {len(video_entries)} 个视频）：{'，'.join(summary_parts)}。{extra_hint}"
+            await self._reply_batch_summary(
+                anchor_event,
+                f"📦 转发相册处理完成（共 {len(video_entries)} 个视频）",
+                queued_items,
+                dup_cnt=dup_cnt,
+                filtered_cnt=filtered_cnt,
+                silent_cards=True,
             )
 
         if all_links:
@@ -1239,11 +1730,13 @@ class VideoBotService:
             # Suppress per-item queue cards for multi-video batches to avoid flooding Telegram.
             is_batch = link.is_range or len(video_items) > 1
             silent_cards = len(video_items) > 1
-            queued_cnt = 0
+            queued_items: list[BatchItem] = []
             filtered_cnt = 0
             dup_cnt = 0
 
             for msg, extracted in video_items:
+                doc, _ = extracted
+                fid = str(doc.id)
                 gid = getattr(msg, "grouped_id", None)
                 fallback_cap = group_captions.get(gid) if gid else None
                 outcome = await self._enqueue_video(
@@ -1257,24 +1750,27 @@ class VideoBotService:
                     silent_queue_card=silent_cards,
                 )
                 if outcome == "queued":
-                    queued_cnt += 1
+                    queued_items.append(
+                        BatchItem(
+                            file_unique_id=fid,
+                            filename=self._current_display_name(fid, f"{fid}.mp4"),
+                            file_size=int(doc.size),
+                            duration_sec=extract_video_duration(doc),
+                        )
+                    )
                 elif outcome == "filtered":
                     filtered_cnt += 1
                 elif outcome == "duplicate":
                     dup_cnt += 1
 
             if is_batch:
-                summary_parts = [f"入队 {queued_cnt} 个"]
-                if dup_cnt:
-                    summary_parts.append(f"跳过重复 {dup_cnt} 个")
-                if filtered_cnt:
-                    summary_parts.append(f"按过滤跳过 {filtered_cnt} 个")
-                extra_hint = ""
-                if queued_cnt > 0 and silent_cards:
-                    pause_hint = "（当前已暂停，发 `/resume` 开始）" if self.rate_limiter.is_paused else ""
-                    extra_hint = f"\n各视频开始下载时会自动弹出进度卡，发 `/queue` 可查看完整队列{pause_hint}。"
-                await event.reply(
-                    f"📦 批量链接 `{link.raw_url}` 处理完成：{'，'.join(summary_parts)}。{extra_hint}"
+                await self._reply_batch_summary(
+                    event,
+                    f"📦 批量链接 `{link.raw_url}` 处理完成",
+                    queued_items,
+                    dup_cnt=dup_cnt,
+                    filtered_cnt=filtered_cnt,
+                    silent_cards=silent_cards,
                 )
 
     async def _ensure_task_status_message(self, task: VideoTask, initial_text: str) -> None:
@@ -1397,9 +1893,9 @@ class VideoBotService:
                 )
                 await safe_edit_message(task.status_message, text, buttons=_cancel_buttons(fid))
 
-            dl_task: asyncio.Task[None] | None = None
+            dl_task: asyncio.Task[Path] | None = None
             try:
-                async def _run_download() -> None:
+                async def _run_download() -> Path:
                     nonlocal last_edit
                     can_proceed = await self._wait_for_disk_space_and_resume(task)
                     if not can_proceed:
@@ -1426,7 +1922,7 @@ class VideoBotService:
                     max_auto_retries = len(self.AUTO_RETRY_DELAYS)
                     for retry_idx in range(max_auto_retries + 1):
                         try:
-                            await download_video_to_nas(
+                            resolved = await download_video_to_nas(
                                 task.source_client,
                                 task.message,
                                 task.doc,
@@ -1438,8 +1934,9 @@ class VideoBotService:
                                 on_progress=on_progress,
                                 rate_limiter=self.rate_limiter,
                                 resume=True,
+                                final_path_provider=lambda: task.final_path,
                             )
-                            return
+                            return resolved if isinstance(resolved, Path) else task.final_path
                         except asyncio.CancelledError:
                             raise
                         except Exception as exc:
@@ -1480,10 +1977,17 @@ class VideoBotService:
                             smoother.reset_sample(
                                 self._resumed_bytes_for(task.part_path, fid, task.doc.size)
                             )
+                    return task.final_path
 
                 dl_task = asyncio.create_task(_run_download())
                 self._active_download_tasks[fid] = dl_task
-                await dl_task
+                resolved_final = await dl_task
+                if (
+                    resolved_final != task.final_path
+                    and resolved_final.exists()
+                    and not task.final_path.exists()
+                ):
+                    os.replace(resolved_final, task.final_path)
 
                 elapsed = max(0.1, time.monotonic() - started_at)
                 final_size = task.final_path.stat().st_size
@@ -1503,9 +2007,12 @@ class VideoBotService:
                     f"📁 路径：`{self._display_path(task.final_path)}`"
                 )
                 edited = await safe_edit_message(task.status_message, done_text, buttons=None)
-                if not edited:
+                if edited:
+                    self._remember_completed_card(fid, task.status_message)
+                else:
                     try:
-                        await self.client.send_message(task.reply_chat_id, done_text)
+                        sent_done = await self.client.send_message(task.reply_chat_id, done_text)
+                        self._remember_completed_card(fid, sent_done)
                     except Exception:
                         logger.debug("发送下载完成通知失败（文件已成功保存）", exc_info=True)
             except asyncio.CancelledError:

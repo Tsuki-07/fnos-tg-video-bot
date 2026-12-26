@@ -109,10 +109,11 @@ class DownloadDBTests(unittest.IsolatedAsyncioTestCase):
                 await db.record_download("doc1", "a.mp4", str(Path(tmp) / "a.mp4"), 1024)
                 await db.record_download("doc2", "b.mp4", str(Path(tmp) / "b.mp4"), 2048)
                 self.assertEqual(await db.get_summary(), (2, 3072))
+                await db.update_download_path("doc1", "a_new.mp4", str(Path(tmp) / "a_new.mp4"))
                 rec = await db.get_by_unique_id("doc1")
                 self.assertIsNotNone(rec)
                 assert rec is not None
-                self.assertEqual(rec.file_name, "a.mp4")
+                self.assertEqual(rec.file_name, "a_new.mp4")
 
                 # Settings
                 await db.set_setting("k", "v1")
@@ -120,7 +121,7 @@ class DownloadDBTests(unittest.IsolatedAsyncioTestCase):
                 await db.delete_setting("k")
                 self.assertIsNone(await db.get_setting("k"))
 
-                # Pending tasks + status_msg update
+                # Pending tasks + status_msg + paths update
                 await db.upsert_pending_task(
                     file_unique_id="doc3",
                     source_kind="user",
@@ -135,9 +136,16 @@ class DownloadDBTests(unittest.IsolatedAsyncioTestCase):
                     file_size=4096,
                 )
                 await db.update_pending_status_msg("doc3", 99, 555)
+                await db.update_pending_paths(
+                    "doc3",
+                    "c_renamed.mp4",
+                    str(Path(tmp) / "c_renamed.mp4.part"),
+                    str(Path(tmp) / "c_renamed.mp4"),
+                )
                 pending = await db.list_pending_tasks()
                 self.assertEqual(len(pending), 1)
                 self.assertEqual(pending[0].status_msg_id, 555)
+                self.assertEqual(pending[0].target_filename, "c_renamed.mp4")
                 await db.remove_pending_task("doc3")
                 self.assertEqual(await db.list_pending_tasks(), [])
 

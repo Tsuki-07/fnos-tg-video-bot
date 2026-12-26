@@ -138,6 +138,35 @@ def build_target_filename(
     return f"{safe_stem}{suffix}"
 
 
+def build_renamed_filename(
+    new_title: str,
+    current_filename: str,
+    *,
+    suffix_index: int | None = None,
+) -> str:
+    """Build a safe renamed video filename, preserving extension and optional _1/_2 suffix."""
+    raw = new_title.strip()
+    if not raw:
+        raise ValueError("新文件名不能为空")
+
+    current_ext = Path(current_filename).suffix.lower() or ".mp4"
+    candidate = Path(raw)
+    candidate_ext = candidate.suffix.lower()
+    if candidate_ext in VIDEO_EXTENSIONS and candidate.stem.strip():
+        stem = candidate.stem.strip()
+        suffix = candidate_ext
+    else:
+        stem = raw
+        suffix = current_ext
+
+    index_tag = f"_{suffix_index}" if suffix_index is not None else ""
+    safe_stem = sanitize_filename(stem)
+    if not safe_stem:
+        raise ValueError("新文件名包含的可用字符为空")
+    truncated_stem = _truncate_stem(safe_stem, f"{index_tag}{suffix}")
+    return f"{truncated_stem}{index_tag}{suffix}"
+
+
 def _norm_path_key(path: Path) -> str:
     return os.path.normcase(os.path.abspath(str(path)))
 

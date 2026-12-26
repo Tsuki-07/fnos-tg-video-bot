@@ -182,11 +182,15 @@ async def handle_command(
     sender_id = event.sender_id
 
     if cmd == "/cancel":
-        if service.login_manager.cancel(sender_id):
+        cancelled_login = service.login_manager.cancel(sender_id)
+        cancelled_rename = service.cancel_rename(sender_id)
+        if cancelled_login:
             await event.reply("❎ 已取消当前个人账号登录流程。")
+        elif cancelled_rename:
+            await event.reply("❎ 已取消修改文件名。")
         else:
             await event.reply(
-                "当前没有进行中的登录流程。如需取消下载，请点击进度消息下的 `❌ 取消下载` 按钮或发 `/cancel_all`。"
+                "当前没有进行中的登录或改名流程。如需取消下载，请点击进度消息下的 `❌ 取消下载` 按钮或发 `/cancel_all`。"
             )
         return
 
@@ -264,17 +268,21 @@ async def handle_command(
                 )
             if len(queued_tasks) > max_show:
                 lines.append(f"  … 还有 {len(queued_tasks) - max_show} 个任务在排队")
-            # Provide quick cancel buttons for the first few queued items
+            # Provide quick rename & cancel buttons for the first few queued items
             for idx, task in enumerate(queued_tasks[:5], start=1):
                 short_name = task.final_path.name
-                if len(short_name) > 22:
-                    short_name = short_name[:20] + "…"
+                if len(short_name) > 16:
+                    short_name = short_name[:14] + "…"
                 buttons.append(
                     [
                         Button.inline(
-                            f"❌ 取消排队 #{idx} {short_name}",
+                            f"✏️ 改名 #{idx}",
+                            data=f"rename:{task.file_unique_id}".encode("utf-8"),
+                        ),
+                        Button.inline(
+                            f"❌ 取消 #{idx} {short_name}",
                             data=f"cancel:{task.file_unique_id}".encode("utf-8"),
-                        )
+                        ),
                     ]
                 )
         else:
